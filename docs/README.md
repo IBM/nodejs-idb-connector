@@ -834,6 +834,8 @@ bindParam(params, callback)
 
       These values are constants which are attached to object returned when you `const idb = require('idb-connector')`.
 
+      For `BINARY` and `BLOB`, `value` must be a `Buffer`. For an `OUT` parameter, or an `INOUT` parameter with no input value, use an empty `Buffer` or `''`. Any other value is rejected. The value is copied when it is bound. `IN` parameters use a copy the size of the data; `OUT` and `INOUT` parameters use a buffer of the parameter's declared size so the procedure's output fits. Binary output values are returned as a `Buffer`.
+
       You can access the constants like: `idb.IN`.
 
 - **callback(error):** `function` to process after `bindParam` is complete.
@@ -902,6 +904,16 @@ bindParameters(params, callback)
 **Parameters:**
 
 - **params**: `array` representing the binding parameter list. 
+
+  Each element is the value for the matching parameter marker. `execute` returns an array with one value for each parameter, in the same order:
+
+  - In a `CALL`, an `OUT` or `INOUT` parameter returns the value the procedure set, and an `IN` parameter returns the value that was passed in.
+  - In other statements, such as `INSERT` or `UPDATE`, every parameter is an input, and its place holds the value that was passed in.
+
+  **Binary parameters (BLOB, BINARY, VARBINARY):** pass the value as a `Buffer`, or `''` for no value. Any other value, such as a non-empty string or a number, is rejected; it is not converted to bytes. The `Buffer` is copied when it is bound, so it can be reused straight away. Binary values in the output array returned by `execute` are `Buffer`s.
+
+  - In statements other than `CALL`, a binary parameter can only be an input, so it is sent as an input only, using a copy the size of the data. An empty `Buffer` or `''` is sent as a zero-length value.
+  - In a `CALL`, a binary parameter is bound as input/output, so `OUT` and `INOUT` procedure parameters return the procedure's value. Use an empty `Buffer` or `''` for an `OUT` parameter, or for an empty `INOUT` value. The driver allocates a buffer of the parameter's declared size for each binary parameter, so a procedure with a very large binary parameter, such as `BLOB(1G)`, pays that cost on every call.
 
 - **callback(error):** `function` to process after `bindParameters` is complete.
      - **error:** `Error object` when `bindParameters` is unsuccessful. Otherwise `error` is set to `null`.
