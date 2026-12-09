@@ -45,7 +45,6 @@
   "scripts": {
     "install": "node-gyp-build",
     "test": "./node_modules/mocha/bin/mocha.js --timeout 30s",
-    "release": "./node_modules/release-it/bin/release-it.js",
     "rebuild": "npm install --build-from-source"
   },
   "dependencies": {
@@ -53,12 +52,10 @@
     "node-gyp-build": "^4.8.4"
   },
   "devDependencies": {
-    "@release-it/conventional-changelog": "^12.0.0",
     "chai": "^4.3.6",
     "eslint": "^8.26.0",
     "eslint-config-airbnb-base": "^15.0.0",
     "eslint-plugin-import": "^2.26.0",
-    "mocha": "^12.0.1",
-    "release-it": "^21.0.0"
+    "mocha": "^12.0.1"
   }
 }
