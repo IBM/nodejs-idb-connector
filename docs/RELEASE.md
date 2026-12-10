@@ -1,23 +1,59 @@
-# Release
+# Release Process
 
-To create a new release the developer first needs to run `release.sh`
+Releases follow a two-phase flow: one or more **release candidates (RC)** are
+published first, then the **final release** is cut once the RC is validated.
+
+---
+
+## Phase 1 - Release Candidate
+
+### 1. Bump the version to an RC
+
+Run `npm version prerelease` to bump the version, create the commit, and create the RC tag (configured via `.npmrc`).
+
 ```sh
-    ./release.sh
+npm version prerelease
 ```
 
-This script will create a new release branch, run release-it, push the new branch upstream.
+### 2. Push the branch and RC tag
 
-From there the developer needs to:
+```sh
+git push origin main
+git push origin $(git describe --tags --abbrev=0)
+```
 
-1) Open a pull request, have it approved by at least 1 reviewer, and merged into the master branch
-2) Create a new release and tag from the [GitHub Web UI](https://github.com/IBM/nodejs-idb-connector/releases/new) with the release and tag name matching the version number in package.json.
+### 3. Build & Publish
 
+1. **Jenkins Build**: On Jenkins, initiate a tag scan and kick off the build for the pushed tag. Jenkins builds the native addon on the IBM i build node and runs `.github/create-release.js` to create the GitHub release and upload the precompiled `prebuilds/os400-ppc64/db2ia.node` binary asset.
+2. **GitHub Action**: Once the GitHub release is published, the [Create Release workflow](../.github/workflows/create-release.yml) triggers automatically. It downloads the `db2ia.node` binary from the release and publishes the package to npm.
 
-After the release is created our Jenkins instance will:
+---
 
-1) Build the package
-2) Update the GH release with the binary asset
-3) Publish the release to NPM
+## Phase 2 - Final Release
 
-After the release, the package version should be bumped to a `*-devel` suffix.
-This will make node-pre-gyp build from source in development builds or when installing the project from a git url.
+### 1. Copy the auto-generated changelog from GitHub
+
+After the RC release is published, GitHub auto-generates release notes.
+Open the release on GitHub, copy the generated notes, and paste them
+as a new entry at the top of [`CHANGELOG.md`](../CHANGELOG.md).
+
+### 2. Bump the version to the final release
+
+Stage `CHANGELOG.md`, then run `npm version release` to convert the RC to the final release, commit the changes, and create the release tag.
+
+```sh
+git add CHANGELOG.md
+npm version release --force
+```
+
+### 3. Push the branch and tag
+
+```sh
+git push origin main
+git push origin $(git describe --tags --abbrev=0)
+```
+
+### 4. Build & Publish
+
+1. **Jenkins Build**: On Jenkins, initiate a tag scan and kick off the build for the pushed tag. Jenkins builds the native addon on the IBM i build node and runs `.github/create-release.js` to create the GitHub release and upload the precompiled `prebuilds/os400-ppc64/db2ia.node` binary asset.
+2. **GitHub Action**: Once the GitHub release is published, the [Create Release workflow](../.github/workflows/create-release.yml) triggers automatically. It downloads the `db2ia.node` binary from the release and publishes the package to npm.
