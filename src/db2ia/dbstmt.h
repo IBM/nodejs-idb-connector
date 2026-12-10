@@ -29,6 +29,8 @@ struct db2ParameterDescription
   int io;
   SQLINTEGER ind;
   void *buf;
+  size_t bufLen; // bytes allocated at buf (binary params only; bounds fetchSp)
+  bool echoInput; // bound input-only, but fetchSp still returns the input value
 };
 
 struct resultSetItem
@@ -145,6 +147,7 @@ private:
 
   db2ParameterDescription *param = NULL;
   int paramCount = 0;
+  bool isCall = false; // the prepared statement is a CALL (set by prepare)
 
   char msg[SQL_MAX_MESSAGE_LENGTH + SQL_SQLSTATE_SIZE + 10];
 };

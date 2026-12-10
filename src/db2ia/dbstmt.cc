@@ -2,9 +2,65 @@
 // SPDX-License-Identifier: MIT
 
 #include "dbstmt.h"
+#include <ctype.h>
+#include <strings.h>
+#include <limits>
 
 Napi::FunctionReference DbStmt::constructor;
 SQLHENV DbStmt::envh;
+
+/*
+ *  isCallStatement
+ *    Returns true if the SQL text is a CALL statement, ignoring leading
+ *    white space, -- line comments and (nested) bracketed comments.
+ *
+ *    Only a CALL can have output parameters, and IBM i CLI cannot report a
+ *    parameter's direction or the statement type after SQLPrepare (the
+ *    parameter descriptor has no direction field and
+ *    SQL_DIAG_DYNAMIC_FUNCTION is not supported), so bindParameters uses
+ *    this to decide how to bind binary values. ODBC {call ...} escape
+ *    syntax is rejected by SQLPrepare on IBM i, so it is not handled.
+ */
+static bool isCallStatement(const char *sql)
+{
+  const char *p = sql;
+  while (*p)
+  {
+    if (isspace((unsigned char)*p))
+      p++;
+    else if (p[0] == '-' && p[1] == '-')
+    {
+      while (*p && *p != '\n')
+        p++;
+    }
+    else if (p[0] == '/' && p[1] == '*')
+    {
+      int depth = 0;
+      while (*p)
+      {
+        if (p[0] == '/' && p[1] == '*')
+        {
+          depth++;
+          p += 2;
+        }
+        else if (p[0] == '*' && p[1] == '/')
+        {
+          p += 2;
+          if (--depth == 0)
+            break;
+        }
+        else
+          p++;
+      }
+    }
+    else
+      break;
+  }
+  if (strncasecmp(p, "CALL", 4) != 0)
+    return false;
+  char next = p[4];
+  return next == '\0' || isspace((unsigned char)next) || next == '(' || next == '/' || next == '-';
+}
 
 DbStmt::DbStmt(const Napi::CallbackInfo &info) : Napi::ObjectWrap<DbStmt>(info)
 {
@@ -527,6 +583,7 @@ public:
   // Executed inside the worker-thread.
   void Execute()
   {
+    dbStatementObject->isCall = isCallStatement((const char *)sqlStatement);
     //Doc https://www.ibm.com/support/knowledgecenter/en/ssw_ibm_i_73/cli/rzadpfnprep.htm
     sqlReturnCode = SQLPrepare(dbStatementObject->stmth, //SQLHSTMT hstmt -Statement handle
                                sqlStatement,             //SQLCHAR* szSqlStr -SQL statement string
@@ -646,6 +703,7 @@ void DbStmt::PrepareSync(const Napi::CallbackInfo &info)
   sqlVec.push_back('\0');
   char *cValue = &sqlVec[0];
 
+  this->isCall = isCallStatement(cValue);
   SQLRETURN sqlReturnCode = SQLPrepare(this->stmth, cValue, SQL_NTS);
   DEBUG(this, "SQLPrepare(%d): %s\n", sqlReturnCode, cValue);
   //check if error occured
@@ -2565,6 +2623,102 @@ void DbStmt::freeBindingRow()
   bindingRowAllocated = false;
 }
 
+/*
+ *  bindBinaryParam
+ *    Prepare a BLOB / BINARY / VARBINARY parameter for SQLBindParameter.
+ *
+ *    The bound pointer must never be the caller's V8 Buffer memory. freeSp()
+ *    passes every parameter buffer to free(), and freeing memory that V8
+ *    owns corrupts the heap (the memory is reused while the Buffer still
+ *    points at it, and V8 later frees it again). The Buffer can also be
+ *    collected or changed between bind and execute. So the value is always
+ *    copied into memory owned by the parameter.
+ *
+ *    - SQL_PARAM_INPUT: CLI only reads `ind` bytes, so an owned copy sized
+ *      to the data is enough. Cost is proportional to the data, not to the
+ *      declared column size.
+ *    - SQL_PARAM_OUTPUT / SQL_PARAM_INPUT_OUTPUT: CLI writes the procedure's
+ *      output value into the buffer, and BufferLength is not used, so the
+ *      buffer must be able to hold the declared parameter size. Any input
+ *      value is copied into the start of it.
+ *
+ *    `value` must be a Buffer, or '' as a placeholder (an OUT parameter, or
+ *    an INOUT with no input). A placeholder, like an empty Buffer, has no
+ *    input data and is sent as a zero-length value. Any other value (a
+ *    non-empty string, a number, an object) is rejected: there is no
+ *    conversion to bytes, and accepting it would silently lose the value.
+ *
+ *    Returns BIND_OK, BIND_NOT_BUFFER for a value that is neither a Buffer
+ *    nor '', BIND_TOO_LONG if the value cannot be described to CLI
+ *    (its length must fit in a 32-bit SQLINTEGER, and no binary column can
+ *    hold more anyway), or BIND_NO_MEMORY if the buffer could not be
+ *    allocated. Nothing is allocated or copied unless BIND_OK is returned.
+ */
+enum BindBinaryResult
+{
+  BIND_OK,
+  BIND_NOT_BUFFER,
+  BIND_TOO_LONG,
+  BIND_NO_MEMORY
+};
+
+static BindBinaryResult bindBinaryParam(db2ParameterDescription *p, Napi::Value value)
+{
+  size_t dataLength = 0;
+  const char *data = nullptr;
+  bool isBuffer = value.IsBuffer();
+  if (isBuffer)
+  {
+    Napi::Buffer<char> buffer = value.As<Napi::Buffer<char>>();
+    dataLength = buffer.Length();
+    data = buffer.Data();
+  }
+  else if (!value.IsString() || value.As<Napi::String>().Utf8Value().length() != 0)
+    return BIND_NOT_BUFFER;
+  if (dataLength > static_cast<size_t>(std::numeric_limits<SQLINTEGER>::max()))
+    return BIND_TOO_LONG;
+
+  size_t allocLen = dataLength;
+  if (p->io != SQL_PARAM_INPUT && p->paramSize > 0)
+    allocLen = std::max(static_cast<size_t>(p->paramSize), dataLength);
+  if (allocLen == 0)
+    allocLen = 1; // never bind a NULL / zero-size pointer
+
+  // For output binds IBM i CLI only reports the returned length in the
+  // indicator when the C type is SQL_C_BLOB; with SQL_C_BINARY the data is
+  // written but the indicator is left at 0 for OUT parameters (and for
+  // INOUT parameters whose input length was 0). SQL_C_BLOB is accepted for
+  // BINARY, VARBINARY and BLOB parameters alike.
+  p->valueType = (p->io == SQL_PARAM_INPUT) ? SQL_C_BINARY : SQL_C_BLOB;
+  p->bufLen = allocLen;
+  if (p->io == SQL_PARAM_INPUT)
+    p->buf = malloc(allocLen); // fully overwritten below (or zero-length)
+  else
+    p->buf = calloc(allocLen, sizeof(char));
+  if (p->buf == nullptr)
+  {
+    p->bufLen = 0;
+    return BIND_NO_MEMORY;
+  }
+  if (dataLength > 0 && p->io != SQL_PARAM_OUTPUT)
+    memcpy(p->buf, data, dataLength);
+
+  p->ind = static_cast<SQLINTEGER>(dataLength);
+  return BIND_OK;
+}
+
+static std::string bindBinaryError(BindBinaryResult result, int paramNumber, Napi::Value value)
+{
+  if (result == BIND_NOT_BUFFER)
+    return "VALUE OF PARAMETER " + std::to_string(paramNumber) +
+           " MUST BE A BUFFER FOR A BINARY PARAMETER ('' OR AN EMPTY BUFFER FOR NO VALUE)\n";
+  if (result == BIND_TOO_LONG)
+    return "VALUE OF PARAMETER " + std::to_string(paramNumber) + " IS TOO LONG (" +
+           std::to_string(value.As<Napi::Buffer<char>>().Length()) + " BYTES; THE MAXIMUM IS " +
+           std::to_string(std::numeric_limits<SQLINTEGER>::max()) + ")\n";
+  return "UNABLE TO ALLOCATE BUFFER FOR PARAMETER " + std::to_string(paramNumber) + "\n";
+}
+
 void DbStmt::freeSp()
 {
   if (param)
@@ -2701,14 +2855,15 @@ int DbStmt::bindParams(Napi::Env env, Napi::Array *params, std::string &error)
       }
       else if (bindIndicator == SQL_BINARY || bindIndicator == SQL_BLOB || value.IsBuffer())
       { //Parameter is blob/binary
-        //convert into Napi::Buffer
-        Napi::Buffer<char> buffer = value.As<Napi::Buffer<char>>();
-        int bufferLength = buffer.Length();
-        param[i].valueType = SQL_C_BINARY;
-        //get a pointer to the buffer
-        char *bufferPtr = buffer.Data();
-        param[i].buf = bufferPtr;
-        param[i].ind = bufferLength;
+        // The caller states the direction explicitly here, so IN binds an
+        // owned copy sized to the data and only OUT / INOUT pay for a
+        // buffer of the declared parameter size. See bindBinaryParam().
+        BindBinaryResult result = bindBinaryParam(&param[i], value);
+        if (result != BIND_OK)
+        {
+          error = bindBinaryError(result, i + 1, value);
+          return -1;
+        }
       }
       else
       { //bindIndicator did not match any cases
@@ -2775,24 +2930,32 @@ int DbStmt::bindParams(Napi::Env env, Napi::Array *params, std::string &error)
       case SQL_BINARY:
       case SQL_BLOB:
       {
-        param[i].valueType = SQL_C_BINARY;
-        if(value.IsBuffer())
+        // bindParameters has no way to say which parameters are outputs,
+        // so it binds everything as INPUT_OUTPUT and execute() returns
+        // one output slot per parameter. For binary types INPUT_OUTPUT
+        // needs a buffer of the declared size (up to 2 GB), because a
+        // procedure's output value can be that long.
+        //
+        // Only a CALL can have output parameters ("All parameters in the
+        // SQL statements that do not call procedures are input
+        // parameters", SQLBindParameter usage notes). So for any other
+        // statement the value is bound INPUT only, from a copy sized to
+        // the data (an empty Buffer or '' is sent as a zero-length
+        // value), and fetchSp() returns that copy in its slot so the
+        // output array keeps its shape. The declared size is therefore
+        // only ever allocated on a CALL, where every binary parameter
+        // stays INPUT_OUTPUT so OUT / INOUT procedure parameters return
+        // their values.
+        if (!isCall)
         {
-          Napi::Buffer<char> buffer = value.As<Napi::Buffer<char>>();
-          int bufferLength = buffer.Length();
-          if(bufferLength > 0)
-          {
-            //get a pointer to the buffer
-            char *bufferPtr = buffer.Data();
-            param[i].buf = bufferPtr;
-            param[i].ind = bufferLength;
-            break;
-          }
+          param[i].io = SQL_PARAM_INPUT;
+          param[i].echoInput = true;
         }
-        if(param[i].paramSize > 0) // bufferLength == 0 or value is ''
+        BindBinaryResult result = bindBinaryParam(&param[i], value);
+        if (result != BIND_OK)
         {
-          param[i].buf = (char *)malloc(param[i].paramSize);;
-          param[i].ind = param[i].paramSize;
+          error = bindBinaryError(result, i + 1, value);
+          return -1;
         }
       }
       break;
@@ -2874,7 +3037,7 @@ int DbStmt::fetchSp(Napi::Env env, Napi::Array *array)
   for (int i = 0, j = 0; i < paramCount; i++)
   {
     db2ParameterDescription *p = &param[i];
-    if (p->io != SQL_PARAM_INPUT)
+    if (p->io != SQL_PARAM_INPUT || p->echoInput)
     {
       // The driver writes SQL_NULL_DATA into the indicator when the procedure
       // returns NULL. Without this check the parameter buffer is read as if it
@@ -2887,6 +3050,15 @@ int DbStmt::fetchSp(Napi::Env env, Napi::Array *array)
         array->Set(j, Napi::Number::New(env, *(double *)p->buf));
       else if (p->valueType == SQL_C_LONG) // Boolean
         array->Set(j, Napi::Boolean::New(env, (bool) *(int *)p->buf));
+      else if (p->valueType == SQL_C_BINARY || p->valueType == SQL_C_BLOB) // BLOB / BINARY / VARBINARY
+      {
+        // Binary data is not NUL-terminated and may contain zero bytes, so
+        // use the returned length rather than reading it as a C string.
+        size_t length = p->ind > 0 ? static_cast<size_t>(p->ind) : 0;
+        if (length > p->bufLen)
+          length = p->bufLen;
+        array->Set(j, Napi::Buffer<char>::Copy(env, (char *)p->buf, length));
+      }
       else
         array->Set(j, Napi::String::New(env, (char *)p->buf));
       j++;
