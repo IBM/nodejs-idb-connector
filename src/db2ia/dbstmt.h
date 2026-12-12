@@ -146,5 +146,5 @@ private:
   db2ParameterDescription *param = NULL;
   int paramCount = 0;
 
-  char msg[SQL_MAX_MESSAGE_LENGTH + SQL_SQLSTATE_SIZE + 10];
+  std::string msg;
 };

@@ -72,32 +72,35 @@ static sqlError returnErrObj(int handleType, SQLINTEGER handle)
                                          &length);                   //SQLSMALLINT* pcbErrorMsg -Pointer total # bytes to return to szErrorMsg (Output)
 
     if (errObj.sqlReturnCode == SQL_SUCCESS)
-        if (errObj.message[length - 1] == '\n')
+        if (length > 0 && errObj.message[length - 1] == '\n')
             errObj.message[length - 1] = '\0';
 
     return errObj;
 }
 
 // In async threads, we cannot access Napi:Env to throw exceptions, but only print the error to the member string `msg`.
-static void printErrorToLog(SQLINTEGER handle, char msg[])
+static void printErrorToLog(SQLINTEGER handle, std::string &msg)
 {
     sqlError errObj = returnErrObj(SQL_HANDLE_STMT, handle);
     if (errObj.sqlReturnCode == SQL_SUCCESS)
-        sprintf((char *)msg, "SQLSTATE=%s SQLCODE=%d %s", errObj.sqlState, (int)errObj.sqlCode, errObj.message);
+        msg = "SQLSTATE=" + std::string((char *)errObj.sqlState) +
+              " SQLCODE=" + std::to_string(errObj.sqlCode) +
+              " " + std::string((char *)errObj.message);
+    else
+        msg.clear();
 }
 
 //experimental way to actually return error messages in callbacks
 static std::string returnErrMsg(int handleType, SQLINTEGER handle)
 {
-    SQLCHAR errMsg[SQL_MAX_MESSAGE_LENGTH + SQL_SQLSTATE_SIZE + 10];
-    std::string error;
     sqlError errObj = returnErrObj(handleType, handle);
     if (errObj.sqlReturnCode == SQL_SUCCESS)
-        sprintf((char *)errMsg, "SQLSTATE=%s SQLCODE=%d %s", errObj.sqlState, (int)errObj.sqlCode, errObj.message);
-
-    //  return Napi::String::New(env, errMsg).Utf8Value();
-    error = errMsg;
-    return error;
+        {
+        return "SQLSTATE=" + std::string((char *)errObj.sqlState) +
+               " SQLCODE=" + std::to_string(errObj.sqlCode) +
+               " " + std::string((char *)errObj.message);
+    }
+    return "";
 }
 
 // In the main thread, we can throw the error message as a Javascript exeception.
@@ -110,8 +113,7 @@ static void throwErrMsg(int handleType, SQLINTEGER handle, Napi::Env env)
 // Throw a customized Javascript exeception.
 static void throwCustomMsg(int code, const char *msg, Napi::Env env)
 {
-    SQLCHAR errMsg[SQL_MAX_MESSAGE_LENGTH + SQL_SQLSTATE_SIZE + 10];
-    sprintf((char *)errMsg, "SQLSTATE=PAERR SQLCODE=%d %s", code, msg);
+    std::string errMsg = "SQLSTATE=PAERR SQLCODE=" + std::to_string(code) + " " + std::string(msg);
     Napi::Error::New(env, Napi::String::New(env, errMsg)).ThrowAsJavaScriptException();
 }
 

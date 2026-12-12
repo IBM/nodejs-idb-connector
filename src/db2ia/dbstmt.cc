@@ -2174,7 +2174,6 @@ void DbStmt::StmtError(const Napi::CallbackInfo &info)
   }
 
   sqlError errObj;
-  char errorMessage[SQL_MAX_MESSAGE_LENGTH + SQL_SQLSTATE_SIZE + 10];
 
   SQLINTEGER sqlReturnCode = SQL_SUCCESS;
   SQLSMALLINT length = 0;
@@ -2192,7 +2191,7 @@ void DbStmt::StmtError(const Napi::CallbackInfo &info)
   switch (sqlReturnCode)
   {
   case SQL_SUCCESS:
-    if (errObj.message[length - 1] == '\n')
+    if (length > 0 && errObj.message[length - 1] == '\n')
       errObj.message[length - 1] = '\0';
     break;
   case SQL_SUCCESS_WITH_INFO: // TODO
@@ -2201,7 +2200,9 @@ void DbStmt::StmtError(const Napi::CallbackInfo &info)
     break;
   }
 
-  sprintf(errorMessage, "SQLSTATE=%s SQLCODE=%d : %s", errObj.sqlState, (int)errObj.sqlCode, errObj.message);
+  std::string errorMessage = "SQLSTATE=" + std::string((char *)errObj.sqlState) +
+                             " SQLCODE=" + std::to_string(errObj.sqlCode) +
+                             " : " + std::string((char *)errObj.message);
   callbackArguments.push_back(Napi::String::New(env, errorMessage));
   callback.Call(callbackArguments);
 }
