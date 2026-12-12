@@ -2799,18 +2799,20 @@ int DbStmt::bindParams(Napi::Env env, Napi::Array *params, std::string &error)
       case SQL_CLOB:
       {
         param[i].valueType = SQL_C_CHAR;
-        param[i].buf = (char *)calloc(param[i].paramSize + 1, sizeof(char));
         if(value.IsString())
         {
           std::string string = value.ToString().Utf8Value();
+          size_t str_length = string.length();
           const char *cString = string.c_str();
-          if(strlen(cString) > 0)
+          if(str_length > 0)
           {
+            param[i].buf = (char *)calloc(std::max(static_cast<size_t>(param[i].paramSize), str_length) + 1, sizeof(char));
             strcpy((char *)param[i].buf, cString);
-            param[i].ind = strlen(cString);
+            param[i].ind = str_length;
             break;
           }
         }
+        param[i].buf = (char *)calloc(param[i].paramSize + 1, sizeof(char));
         // value is '' -> output param
         param[i].ind = param[i].paramSize;
       }
